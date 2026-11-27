@@ -3,8 +3,10 @@
 // Design constraints (see archive/2026-11-27_newapi-cli/README.md):
 //   - standard library only: no cobra, no gin, no gorm. It builds in seconds and
 //     can be shipped as a single binary next to the server binary.
-//   - read-only by default: every subcommand here only issues GET requests.
-//     Commands that need X-Security-Proof (channel key reveal, access token
+//   - every subcommand is dry-run by default. Read commands issue GET only;
+//     the two write commands (user-quota, channel-status) print the request they
+//     would send and do nothing unless --yes is given explicitly.
+//   - commands that need X-Security-Proof (channel key reveal, access token
 //     management) are deliberately absent from this build.
 //   - auth: Bearer token from --token, then $NEWAPI_TOKEN, then the login cache
 //     written by `newapi-cli login` (~/.newapi/token.json, 0600).
@@ -58,18 +60,25 @@ type apiEnvelope struct {
 }
 
 func (c *client) do(method, path string, body any) (json.RawMessage, error) {
+	data, _, err := c.doStatus(method, path, body)
+	return data, err
+}
+
+// doStatus is do plus the HTTP status code, which the write commands print back
+// to the operator ("EXECUTED <METHOD> <PATH> -> HTTP <code>").
+func (c *client) doStatus(method, path string, body any) (json.RawMessage, int, error) {
 	var rdr io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		rdr = bytes.NewReader(raw)
 	}
 	url := strings.TrimRight(c.base, "/") + path
 	req, err := http.NewRequest(method, url, rdr)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -78,21 +87,21 @@ func (c *client) do(method, path string, body any) (json.RawMessage, error) {
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s %s: %w", method, path, err)
+		return nil, 0, fmt.Errorf("%s %s: %w", method, path, err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, resp.StatusCode, err
 	}
 
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		// Non-JSON body (e.g. plain text health probe).
 		if resp.StatusCode >= 400 {
-			return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncate(string(raw), 200))
+			return nil, resp.StatusCode, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncate(string(raw), 200))
 		}
-		return raw, nil
+		return raw, resp.StatusCode, nil
 	}
 	if resp.StatusCode >= 400 || (!env.Success && env.Code != "") {
 		msg := messageText(env.Message)
@@ -103,12 +112,12 @@ func (c *client) do(method, path string, body any) (json.RawMessage, error) {
 		if code == "" {
 			code = "HTTP_" + strconv.Itoa(resp.StatusCode)
 		}
-		return nil, &apiError{Status: resp.StatusCode, Code: code, Message: msg}
+		return nil, resp.StatusCode, &apiError{Status: resp.StatusCode, Code: code, Message: msg}
 	}
 	if len(env.Data) == 0 || string(env.Data) == "null" {
-		return json.RawMessage("{}"), nil
+		return json.RawMessage("{}"), resp.StatusCode, nil
 	}
-	return env.Data, nil
+	return env.Data, resp.StatusCode, nil
 }
 
 type apiError struct {
@@ -481,6 +490,10 @@ func run(args []string) int {
 		return cmdGet(c, "/api/models")
 	case "raw":
 		return cmdRaw(c, argv)
+	case "user-quota":
+		return cmdUserQuota(c, argv)
+	case "channel-status":
+		return cmdChannelStatus(c, argv)
 	default:
 		fmt.Fprintf(os.Stderr, "未知命令 %q\n\n", cmd)
 		usage()
@@ -489,7 +502,7 @@ func run(args []string) int {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `newapi-cli —— New API 只读命令行客户端
+	fmt.Fprint(os.Stderr, `newapi-cli —— New API 命令行客户端（写命令默认 dry-run）
 
 用法: newapi-cli [全局参数] <命令> [参数...]
 
@@ -514,10 +527,25 @@ func usage() {
   models                                可用模型清单
   raw <METHOD> <PATH> [--body JSON]     任意请求兜底
 
+写命令（默认 dry-run，只有给 --yes 才真正发送）:
+  user-quota <user_id> --delta <int> [--remark TEXT] [--yes]
+                                        POST /api/user/manage
+                                        body {"id":<id>,"action":"add_quota","value":<delta>}
+  channel-status <id> --enable|--disable [--yes]
+                                        POST /api/channel/
+                                        body {"id":<id>,"status":1|2}
+
+  不给 --yes 时只打印 "DRY-RUN <METHOD> <PATH>" 与格式化后的 body，不发任何请求；
+  参数缺失或冲突（--delta 与 --remark 同时缺省、--enable 与 --disable 同时给或都不给）
+  报错并退出码 2。
+
 示例:
   newapi-cli --base http://127.0.0.1:3000 login --user root --password-stdin
   newapi-cli channels --size 5
   newapi-cli logs --type 2 --size 5 --json
+  newapi-cli user-quota 1 --delta 500              # 仅打印将要发送的请求
+  newapi-cli user-quota 1 --delta 500 --yes        # 真正发送
+  newapi-cli channel-status 1 --disable            # 仅打印，不改状态
 `)
 }
 
@@ -590,15 +618,15 @@ func cmdWhoami(c *client) int {
 		return printAndDone(c, data)
 	}
 	var u struct {
-		Id          int     `json:"id"`
-		Username    string  `json:"username"`
-		DisplayName string  `json:"display_name"`
-		Role        int     `json:"role"`
-		Status      int     `json:"status"`
-		Quota       float64 `json:"quota"`
-		UsedQuota   float64 `json:"used_quota"`
-		RequestCount int    `json:"request_count"`
-		Group       string  `json:"group"`
+		Id           int     `json:"id"`
+		Username     string  `json:"username"`
+		DisplayName  string  `json:"display_name"`
+		Role         int     `json:"role"`
+		Status       int     `json:"status"`
+		Quota        float64 `json:"quota"`
+		UsedQuota    float64 `json:"used_quota"`
+		RequestCount int     `json:"request_count"`
+		Group        string  `json:"group"`
 	}
 	if err := json.Unmarshal(data, &u); err != nil {
 		return fail("解析失败: %v", err)
@@ -708,4 +736,172 @@ func cmdRaw(c *client, argv []string) int {
 		return fail("请求失败: %v", err)
 	}
 	return printAndDone(c, data)
+}
+
+// ------------------------------------------------------------ write commands
+//
+// Write commands are double-gated: without --yes they only render the request
+// they would send (DRY-RUN) and exit 0; with --yes they send it and print the
+// HTTP status code. Nothing here mutates state at dry-run time.
+
+// writeRequest is a mutating call rendered by execWrite so the dry-run output
+// and the real request can never drift apart.
+type writeRequest struct {
+	Method string
+	Path   string
+	Body   any
+}
+
+// execWrite prints "DRY-RUN <METHOD> <PATH>" plus the pretty-printed body when
+// yes is false, and otherwise sends the request and prints
+// "EXECUTED <METHOD> <PATH> -> HTTP <code>".
+func (c *client) execWrite(w writeRequest, yes bool) int {
+	body, err := json.MarshalIndent(w.Body, "", "  ")
+	if err != nil {
+		return fail("序列化请求体失败: %v", err)
+	}
+	if !yes {
+		fmt.Printf("DRY-RUN %s %s\n", w.Method, w.Path)
+		fmt.Printf("%s\n", body)
+		return 0
+	}
+
+	data, status, err := c.doStatus(w.Method, w.Path, w.Body)
+	if status > 0 {
+		fmt.Printf("EXECUTED %s %s -> HTTP %d\n", w.Method, w.Path, status)
+	} else {
+		fmt.Printf("EXECUTED %s %s -> 未建立连接\n", w.Method, w.Path)
+	}
+	if err != nil {
+		return fail("执行失败: %v", err)
+	}
+	return printAndDone(c, data)
+}
+
+// parseInterspersed splits argv into flags and positional arguments and parses
+// the flags, so "cmd <id> --flag value" works even though the standard flag
+// package stops at the first non-flag token. Unknown flags are forwarded to
+// fs.Parse so they still produce the usual "flag provided but not defined".
+func parseInterspersed(fs *flag.FlagSet, argv []string) error {
+	var flags, pos []string
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
+		if arg == "--" {
+			pos = append(pos, argv[i+1:]...)
+			break
+		}
+		if len(arg) > 1 && arg[0] == '-' {
+			flags = append(flags, arg)
+			if strings.Contains(arg, "=") {
+				continue
+			}
+			f := fs.Lookup(strings.TrimLeft(arg, "-"))
+			if f == nil {
+				continue // let Parse report it
+			}
+			if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+				continue
+			}
+			if i+1 < len(argv) {
+				flags = append(flags, argv[i+1])
+				i++
+			}
+			continue
+		}
+		pos = append(pos, arg)
+	}
+	return fs.Parse(append(flags, pos...))
+}
+
+// parseWriteArgs parses argv for a write command, requiring exactly one
+// positional id and printing usage on any parameter problem (exit code 2).
+func parseWriteArgs(fs *flag.FlagSet, argv []string, usageLine string) (int, int) {
+	fs.SetOutput(os.Stderr)
+	if err := parseInterspersed(fs, argv); err != nil {
+		return 0, 2
+	}
+	rest := fs.Args()
+	if len(rest) != 1 {
+		fmt.Fprintf(os.Stderr, "用法: %s\n", usageLine)
+		return 0, 2
+	}
+	id, err := strconv.Atoi(rest[0])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "id 必须是整数: %q\n用法: %s\n", rest[0], usageLine)
+		return 0, 2
+	}
+	return id, 0
+}
+
+const (
+	userQuotaUsage     = "newapi-cli user-quota <user_id> --delta <int> [--remark TEXT] [--yes]"
+	channelStatusUsage = "newapi-cli channel-status <id> --enable|--disable [--yes]"
+)
+
+// userQuotaBody is the /api/user/manage payload. Field order is the order the
+// server docs list them in, so dry-run output reads like the spec.
+type userQuotaBody struct {
+	Id     int    `json:"id"`
+	Action string `json:"action"`
+	Value  *int   `json:"value,omitempty"`
+	Remark string `json:"remark,omitempty"`
+}
+
+// channelStatusBody is the /api/channel/ payload; 1=启用, 2=禁用.
+type channelStatusBody struct {
+	Id     int `json:"id"`
+	Status int `json:"status"`
+}
+
+// cmdUserQuota POSTs /api/user/manage with action=add_quota.
+// --delta and --remark may not be missing at the same time.
+func cmdUserQuota(c *client, argv []string) int {
+	fs := flag.NewFlagSet("user-quota", flag.ContinueOnError)
+	delta := fs.Int("delta", 0, "增加的额度（内部 quota 单位，可为负数）")
+	remark := fs.String("remark", "", "备注文案（可选）")
+	yes := fs.Bool("yes", false, "真正发送请求；缺省只做 dry-run")
+	id, code := parseWriteArgs(fs, argv, userQuotaUsage)
+	if code != 0 {
+		return code
+	}
+
+	deltaSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "delta" {
+			deltaSet = true
+		}
+	})
+	if !deltaSet && *remark == "" {
+		fmt.Fprintf(os.Stderr, "--delta 与 --remark 不能同时缺省\n用法: %s\n", userQuotaUsage)
+		return 2
+	}
+
+	body := userQuotaBody{Id: id, Action: "add_quota", Remark: *remark}
+	if deltaSet {
+		body.Value = delta
+	}
+	return c.execWrite(writeRequest{Method: http.MethodPost, Path: "/api/user/manage", Body: body}, *yes)
+}
+
+// cmdChannelStatus POSTs /api/channel/ with status=1 (enable) or 2 (disable).
+// --enable and --disable are mutually exclusive and one of them is required.
+func cmdChannelStatus(c *client, argv []string) int {
+	fs := flag.NewFlagSet("channel-status", flag.ContinueOnError)
+	enable := fs.Bool("enable", false, "启用渠道（status=1）")
+	disable := fs.Bool("disable", false, "禁用渠道（status=2）")
+	yes := fs.Bool("yes", false, "真正发送请求；缺省只做 dry-run")
+	id, code := parseWriteArgs(fs, argv, channelStatusUsage)
+	if code != 0 {
+		return code
+	}
+
+	if *enable == *disable {
+		fmt.Fprintf(os.Stderr, "--enable 与 --disable 必须且只能给一个\n用法: %s\n", channelStatusUsage)
+		return 2
+	}
+	status := 2
+	if *enable {
+		status = 1
+	}
+	return c.execWrite(writeRequest{Method: http.MethodPost, Path: "/api/channel/", Body: channelStatusBody{Id: id, Status: status}}, *yes)
 }
