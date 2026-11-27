@@ -748,27 +748,40 @@ func cmdLogs(c *client, argv []string) int {
 }
 
 func cmdRaw(c *client, argv []string) int {
-	fs := flag.NewFlagSet("raw", flag.ContinueOnError)
-	body := fs.String("body", "", "请求体 JSON（POST/PUT 时使用）")
-	fs.SetOutput(os.Stderr)
-	if err := fs.Parse(argv); err != nil {
-		return 2
+	// --body 可以写在 METHOD/PATH 前后任意位置：Go 的 flag 包在第 1 个非 flag
+	// 参数处停止解析，直接 fs.Parse(argv) 会漏掉 `raw POST /x --body {...}` 这种写法。
+	var body string
+	var pos []string
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		switch {
+		case a == "--body" || a == "-body":
+			if i+1 < len(argv) {
+				body = argv[i+1]
+				i++
+			}
+		case strings.HasPrefix(a, "--body="):
+			body = strings.TrimPrefix(a, "--body=")
+		case strings.HasPrefix(a, "-body="):
+			body = strings.TrimPrefix(a, "-body=")
+		default:
+			pos = append(pos, a)
+		}
 	}
-	rest := fs.Args()
-	if len(rest) < 2 {
+	if len(pos) < 2 {
 		return fail("用法: newapi-cli raw <METHOD> <PATH> [--body JSON]")
 	}
-	method := strings.ToUpper(rest[0])
+	method := strings.ToUpper(pos[0])
 	if method != http.MethodGet && method != http.MethodPost {
 		return fail("本版本只允许 GET / POST（写操作需评审后再放行）")
 	}
 	var payload any
-	if *body != "" {
-		if err := json.Unmarshal([]byte(*body), &payload); err != nil {
+	if body != "" {
+		if err := json.Unmarshal([]byte(body), &payload); err != nil {
 			return fail("--body 不是合法 JSON: %v", err)
 		}
 	}
-	data, err := c.do(method, rest[1], payload)
+	data, err := c.do(method, pos[1], payload)
 	if err != nil {
 		return fail("请求失败: %v", err)
 	}
