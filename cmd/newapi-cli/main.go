@@ -410,6 +410,40 @@ func saveCache(tc tokenCache) error {
 
 // ---------------------------------------------------------------- commands
 
+// valuedGlobalFlags take a value on the next argument when not written as --k=v.
+var valuedGlobalFlags = map[string]bool{
+	"--base": true, "-base": true,
+	"--token": true, "-token": true,
+	"--timeout": true, "-timeout": true,
+}
+
+// extractGlobalFlags splits args into global flags (with their values) and the
+// remainder, so `newapi logs --size 2 --json` behaves like
+// `newapi --json logs --size 2`. Without this, Go's flag package stops parsing
+// at the first non-flag argument and reports "flag provided but not defined".
+func extractGlobalFlags(args []string) (globals, rest []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		name := a
+		if eq := strings.IndexByte(a, '='); eq > 0 {
+			name = a[:eq]
+		}
+		switch {
+		case name == "--json" || name == "-json":
+			globals = append(globals, a)
+		case valuedGlobalFlags[name]:
+			globals = append(globals, a)
+			if !strings.Contains(a, "=") && i+1 < len(args) {
+				globals = append(globals, args[i+1])
+				i++
+			}
+		default:
+			rest = append(rest, a)
+		}
+	}
+	return globals, rest
+}
+
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
@@ -422,7 +456,10 @@ func run(args []string) int {
 	jsonOut := fs.Bool("json", false, "输出原始 JSON")
 	timeout := fs.Duration("timeout", 20*time.Second, "单请求超时")
 	fs.Usage = usage
-	if err := fs.Parse(args); err != nil {
+	// 全局参数允许出现在子命令之后（`newapi logs --size 2 --json`），
+	// 否则 Go 的 flag 包会在第一个非 flag 参数处停止解析，编排脚本很容易写错。
+	globals, tail := extractGlobalFlags(args)
+	if err := fs.Parse(append(globals, tail...)); err != nil {
 		return 2
 	}
 	rest := fs.Args()
