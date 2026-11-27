@@ -8,9 +8,15 @@ DEV_POSTGRES_DB = new-api
 DEV_POSTGRES_USER = root
 DEV_SQLITE_PATH ?= one-api.db
 
-.PHONY: all build-web build-all-web start-api dev dev-api dev-api-rebuild dev-web reset-setup test
+.PHONY: all build-web build-all-web build-cli start-api dev dev-api dev-api-rebuild dev-web reset-setup test
 
 all: build-all-web start-api
+
+# build-cli 编译只读管理 CLI（cmd/newapi-cli，纯标准库，不依赖 web/dist）。
+build-cli:
+	@echo "Building newapi-cli..."
+	@GOWORK=off go build -o bin/newapi-cli ./cmd/newapi-cli
+	@echo "  -> bin/newapi-cli"
 
 build-web:
 	@echo "Building web frontend..."
