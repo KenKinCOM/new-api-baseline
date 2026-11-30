@@ -39,8 +39,11 @@ jobs:
           else
             VERSION="cli/v0.0.0-dev.$(git rev-parse --short HEAD)"
           fi
+          # artifact 名不允许含 "/"，单独准备一个干净版本号
+          SAFE_VERSION="$(printf '%s' "$VERSION" | sed -E 's#^cli/v?##; s#^v##')"
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-          echo "version = $VERSION"
+          echo "SAFE_VERSION=$SAFE_VERSION" >> "$GITHUB_ENV"
+          echo "version = $VERSION  (safe = $SAFE_VERSION)"
 
       - name: Unit tests
         run: GOWORK=off go test ./cmd/newapi-cli -count=1
@@ -56,7 +59,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: newapi-cli-${{ env.VERSION }}
+          name: newapi-cli-${{ env.SAFE_VERSION }}
           path: dist/cli/
           retention-days: 14
 
