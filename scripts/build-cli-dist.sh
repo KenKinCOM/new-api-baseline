@@ -70,7 +70,9 @@ else
 fi
 
 # ---- 校验和 ----
-(cd "$OUT" && sha256sum newapi-cli-* *.zip *.tar.gz *.deb 2>/dev/null > sha256sums.txt)
+# 只覆盖要发布的文件（压缩包 + deb）。裸二进制不进 release，写进 sums 会让
+# 用户执行 `sha256sum -c` 时报 "No such file"。
+(cd "$OUT" && sha256sum *.zip *.tar.gz *.deb 2>/dev/null > sha256sums.txt)
 echo
 echo "--- $OUT ---"
 ls -1 "$OUT"
