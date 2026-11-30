@@ -8,15 +8,27 @@ DEV_POSTGRES_DB = new-api
 DEV_POSTGRES_USER = root
 DEV_SQLITE_PATH ?= one-api.db
 
-.PHONY: all build-web build-all-web build-cli start-api dev dev-api dev-api-rebuild dev-web reset-setup test
+.PHONY: all build-web build-all-web build-cli build-cli-dist start-api dev dev-api dev-api-rebuild dev-web reset-setup test
 
 all: build-all-web start-api
 
-# build-cli 编译只读管理 CLI（cmd/newapi-cli，纯标准库，不依赖 web/dist）。
+# --- CLI 版本注入 -------------------------------------------------------------
+# 优先用 cli/v* tag；没有就用短 commit。VERSION 可外部覆盖：make build-cli VERSION=cli/v0.2.0
+CLI_VERSION ?= $(shell git describe --tags --match 'cli/v*' --always --dirty 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo dev)
+CLI_COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+CLI_DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+CLI_LDFLAGS  = -s -w -X main.version=$(CLI_VERSION) -X main.commit=$(CLI_COMMIT) -X main.buildDate=$(CLI_DATE)
+
+# build-cli 编译本机 CLI（cmd/newapi-cli，纯标准库，不依赖 web/dist）。
 build-cli:
-	@echo "Building newapi-cli..."
-	@GOWORK=off go build -o bin/newapi-cli ./cmd/newapi-cli
+	@echo "Building newapi-cli $(CLI_VERSION)..."
+	@GOWORK=off CGO_ENABLED=0 go build -trimpath -ldflags "$(CLI_LDFLAGS)" -o bin/newapi-cli ./cmd/newapi-cli
+	@bin/newapi-cli --version
 	@echo "  -> bin/newapi-cli"
+
+# build-cli-dist 交叉编译 5 个平台并打包（zip/tar.gz/deb + sha256），产物落 dist/cli/
+build-cli-dist:
+	@bash scripts/build-cli-dist.sh "$(CLI_VERSION)"
 
 build-web:
 	@echo "Building web frontend..."

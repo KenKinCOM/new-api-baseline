@@ -1,0 +1,92 @@
+name: Release newapi-cli
+
+# CLI 独立发布线：只响应 cli/v* tag，不参与主服务 release。
+# 交叉编译不需要多平台 runner，一个 ubuntu job 出全部 5 个平台。
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（如 cli/v0.1.0），留空则用当前 commit'
+        required: false
+  push:
+    tags:
+      - 'cli/v*'
+
+jobs:
+  cli:
+    name: Build & Package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+
+      - name: Determine version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/}"
+          elif [[ -n "${{ github.event.inputs.version }}" ]]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION="cli/v0.0.0-dev.$(git rev-parse --short HEAD)"
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version = $VERSION"
+
+      - name: Unit tests
+        run: GOWORK=off go test ./cmd/newapi-cli -count=1
+
+      - name: Build and package
+        run: bash scripts/build-cli-dist.sh "$VERSION"
+
+      - name: Show artifacts
+        run: |
+          ls -la dist/cli/
+          cat dist/cli/sha256sums.txt
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: newapi-cli-${{ env.VERSION }}
+          path: dist/cli/
+          retention-days: 14
+
+      - name: Release
+        uses: softprops/action-gh-release@718ea10b132b3b2eba29c1007bb80653f286566b # v3.0.1
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          name: newapi-cli ${{ env.VERSION }}
+          tag_name: ${{ env.VERSION }}
+          body: |
+            newapi-cli —— New API 命令行客户端（只读查询 + dry-run 守卫的写命令）。
+
+            | 平台 | 文件 |
+            |---|---|
+            | Linux x86-64 | `newapi-cli_*_linux_amd64.tar.gz` |
+            | Linux arm64 | `newapi-cli_*_linux_arm64.tar.gz` |
+            | Windows x86-64 | `newapi-cli_*_windows_amd64.zip` |
+            | macOS Intel | `newapi-cli_*_darwin_amd64.zip` |
+            | macOS Apple Silicon | `newapi-cli_*_darwin_arm64.zip` |
+            | Debian/Ubuntu | `newapi-cli_*_amd64.deb` |
+
+            安装：解压后放入 PATH，或 `dpkg -i newapi-cli_*_amd64.deb`。
+            校验：`sha256sum -c sha256sums.txt`。
+
+            注意：macOS / Windows 二进制未签名，首次运行可能被 Gatekeeper / SmartScreen 拦，
+            需要右键打开或临时放行。用法见 `cmd/newapi-cli/README.md`。
+          files: |
+            dist/cli/*.zip
+            dist/cli/*.tar.gz
+            dist/cli/*.deb
+            dist/cli/sha256sums.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

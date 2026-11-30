@@ -36,6 +36,19 @@ const (
 	tokenCacheRel = ".newapi/token.json"
 )
 
+// Injected at build time:
+//
+//	go build -ldflags "-X main.version=cli/v0.1.0 -X main.commit=abc1234 -X main.buildDate=..."
+var (
+	version   = "dev"
+	commit    = "unknown"
+	buildDate = "unknown"
+)
+
+func versionString() string {
+	return fmt.Sprintf("newapi-cli %s (commit %s, built %s)", version, commit, buildDate)
+}
+
 type client struct {
 	base    string
 	token   string
@@ -449,6 +462,10 @@ func main() {
 }
 
 func run(args []string) int {
+	if len(args) > 0 && (args[0] == "--version" || args[0] == "-version" || args[0] == "-v") {
+		fmt.Println(versionString())
+		return 0
+	}
 	fs := flag.NewFlagSet("newapi-cli", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	base := fs.String("base", "", "服务地址，默认取缓存或 "+defaultBase)
@@ -494,6 +511,9 @@ func run(args []string) int {
 	switch cmd {
 	case "help", "-h", "--help":
 		usage()
+		return 0
+	case "version":
+		fmt.Println(versionString())
 		return 0
 	case "login":
 		return cmdLogin(c, argv)
@@ -550,6 +570,7 @@ func usage() {
   --timeout 20s     单请求超时
 
 命令:
+  version                               打印版本、commit 与构建时间
   login [--user U] [--password-stdin]   登录取令牌并缓存到 ~/.newapi/token.json
   whoami                                当前身份与余额
   health                                健康探针 /api/healthz 与 /api/readyz

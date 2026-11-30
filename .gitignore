@@ -47,3 +47,6 @@ go.work.sum
 
 # 本地构建产物（make build-cli）
 /bin/newapi-cli
+
+# CLI 交叉编译产物（make build-cli-dist）
+/dist/

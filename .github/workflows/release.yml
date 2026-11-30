@@ -12,6 +12,8 @@ on:
     tags:
       - '*'
       - '!*-alpha*'
+      # CLI 有独立的 cli-release.yml，别让 cli/v* 触发主服务三平台构建
+      - '!cli/*'
 
 jobs:
   linux:
